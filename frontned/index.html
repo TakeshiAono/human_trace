@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>人カウンター付き動画プレイヤー</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      padding: 16px;
+    }
+
+    .video-container {
+      position: relative;
+      display: inline-block;
+    }
+
+    video {
+      max-width: 800px;
+      width: 100%;
+      background: #000;
+    }
+
+    canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
+      pointer-events: none;
+    }
+
+    .controls {
+      margin-top: 8px;
+    }
+
+    button {
+      margin: 2px;
+      padding: 4px 8px;
+    }
+
+    .info {
+      margin-top: 8px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>動画内の人物カウント・可視化デモ</h1>
+
+  <div>
+    <input type="file" id="fileInput" accept="video/*" />
+    <button id="uploadBtn">アップロード＆解析</button>
+  </div>
+
+  <div class="info">
+    <div>総ユニーク人数: <span id="totalCount">-</span></div>
+    <div>現在時刻までに登場した人数: <span id="currentCount">-</span></div>
+    <div>今の画面上の人数: <span id="visibleCount">-</span></div>
+  </div>
+
+  <div class="video-container" id="videoContainer" style="display:none;">
+    <video id="video" controls></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="controls" id="speedControls" style="display:none;">
+    <div>再生速度（正方向）:</div>
+    <button data-rate="1">1x</button>
+    <button data-rate="2">2x</button>
+    <button data-rate="5">5x</button>
+    <button data-rate="10">10x</button>
+
+    <div style="margin-top:8px;">逆再生（巻き戻し）:</div>
+    <button data-reverse-rate="1">-1x</button>
+    <button data-reverse-rate="2">-2x</button>
+    <button data-reverse-rate="5">-5x</button>
+    <button data-reverse-rate="10">-10x</button>
+    <button id="reverseStop">逆再生停止</button>
+  </div>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8000"; // FastAPI のURL
+
+    const fileInput = document.getElementById("fileInput");
+    const uploadBtn = document.getElementById("uploadBtn");
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const videoContainer = document.getElementById("videoContainer");
+    const speedControls = document.getElementById("speedControls");
+    const totalCountSpan = document.getElementById("totalCount");
+    const currentCountSpan = document.getElementById("currentCount");
+    const visibleCountSpan = document.getElementById("visibleCount");
+
+    let detection = null;
+    let reverseInterval = null;
+
+    // 各人物IDごとに色を固定するマップ
+    const idColorMap = new Map();
+    const COLOR_PALETTE = [
+      "#ff4b4b", "#4bff4b", "#4b4bff", "#ffd84b", "#ff4bff",
+      "#4bffff", "#ff7f50", "#7fff00", "#00fa9a", "#1e90ff",
+      "#ba55d3", "#ff1493", "#00ced1", "#ffa500", "#adff2f"
+    ];
+
+    function getColorForId(id) {
+      if (!idColorMap.has(id)) {
+        const idx = idColorMap.size % COLOR_PALETTE.length;
+        idColorMap.set(id, COLOR_PALETTE[idx]);
+      }
+      return idColorMap.get(id);
+    }
+
+    uploadBtn.addEventListener("click", async () => {
+      const file = fileInput.files[0];
+      if (!file) {
+        alert("動画ファイルを選択してください");
+        return;
+      }
+
+      const formData = new FormData();
+      formData.append("file", file);
+
+      uploadBtn.disabled = true;
+      uploadBtn.textContent = "アップロード＆解析中...";
+
+      try {
+        const res = await fetch(`${API_BASE}/upload`, {
+          method: "POST",
+          body: formData,
+        });
+        if (!res.ok) {
+          throw new Error("アップロード失敗");
+        }
+        const data = await res.json();
+        console.log("フレーム秒数とボックスの座標", data)
+        detection = data.detection;
+
+        // 動画URLを設定
+        const videoUrl = API_BASE + data.videoUrl;
+        video.src = videoUrl;
+
+        // キャンバスサイズを動画と同期
+        video.addEventListener("loadedmetadata", () => {
+          videoContainer.style.display = "inline-block";
+          speedControls.style.display = "block";
+
+          overlay.width = video.videoWidth;
+          overlay.height = video.videoHeight;
+
+          const rect = video.getBoundingClientRect();
+          overlay.style.width = rect.width + "px";
+          overlay.style.height = rect.height + "px";
+        }, { once: true });
+
+        // 総ユニーク人数
+        totalCountSpan.textContent = detection.unique_people_count ?? "-";
+
+        // 再生中にオーバーレイ更新
+        video.addEventListener("timeupdate", onTimeUpdate);
+
+      } catch (err) {
+        console.error(err);
+        alert("エラーが発生しました");
+      } finally {
+        uploadBtn.disabled = false;
+        uploadBtn.textContent = "アップロード＆解析";
+      }
+    });
+
+    function onTimeUpdate() {
+      if (!detection) return;
+      const t = video.currentTime;
+      drawBoxesAtTime(t);
+      updateCurrentCount(t);
+    }
+
+    function drawBoxesAtTime(t) {
+      const ctx = overlay.getContext("2d");
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+      const frames = detection.frames;
+      if (!frames || frames.length === 0) return;
+
+      // 一番近いフレームを探す（ざっくり）
+      let closest = frames[0];
+      let minDiff = Math.abs(frames[0].t - t);
+      for (const f of frames) {
+        const diff = Math.abs(f.t - t);
+        if (diff < minDiff) {
+          minDiff = diff;
+          closest = f;
+        }
+      }
+
+      const boxes = closest.boxes || [];
+
+      // 今の画面上の人数 = このフレームの box 数
+      visibleCountSpan.textContent = boxes.length;
+
+      ctx.lineWidth = 2;
+      ctx.font = "16px sans-serif";
+
+      for (const b of boxes) {
+        const x = b.x1;
+        const y = b.y1;
+        const w = b.x2 - b.x1;
+        const h = b.y2 - b.y1;
+
+        const color = getColorForId(b.id);
+
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+
+        ctx.strokeRect(x, y, w, h);
+        ctx.fillText(`#${b.id}`, x, y - 4);
+      }
+    }
+
+    function updateCurrentCount(t) {
+      const frames = detection.frames;
+      const seenIds = new Set();
+      for (const f of frames) {
+        if (f.t <= t) {
+          for (const b of f.boxes) {
+            seenIds.add(b.id);
+          }
+        } else {
+          break;
+        }
+      }
+      currentCountSpan.textContent = seenIds.size;
+    }
+
+    // ===== 再生速度（正方向 & 逆再生） =====
+    speedControls.addEventListener("click", (e) => {
+      const btn = e.target;
+      const rate = btn.getAttribute("data-rate");
+      if (rate) {
+        stopReverse();
+        video.playbackRate = Number(rate);
+        video.play();
+      }
+
+      const reverseRate = btn.getAttribute("data-reverse-rate");
+      if (reverseRate) {
+        startReverse(Number(reverseRate));
+      }
+    });
+
+    document.getElementById("reverseStop").addEventListener("click", () => {
+      stopReverse();
+    });
+
+    function startReverse(rate) {
+      stopReverse();
+      video.pause();
+
+      const fps = detection.fps || 30;
+      const step = (1 / fps) * rate; // 少しずつ戻す
+
+      reverseInterval = setInterval(() => {
+        video.currentTime = Math.max(0, video.currentTime - step);
+        if (video.currentTime <= 0.001) {
+          stopReverse();
+        }
+      }, 1000 / fps);
+    }
+
+    function stopReverse() {
+      if (reverseInterval) {
+        clearInterval(reverseInterval);
+        reverseInterval = null;
+      }
+    }
+  </script>
+</body>
+
+</html>
